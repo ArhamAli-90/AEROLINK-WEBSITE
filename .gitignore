@@ -1,0 +1,13 @@
+# Compiled Java artifacts
+*.class
+
+# Vercel & local build/cache folders
+.vercel/
+node_modules/
+
+# IDE & OS metadata
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
