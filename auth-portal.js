@@ -1,0 +1,1269 @@
+/**
+ * AEROLINK Authentication, Role-Based Routing & Operations Portal Engine
+ * Supports unified login via Email, Username, or Operator ID + Password,
+ * Face ID / Social quick sign-in, self-registration with live password meter,
+ * multi-view switching across Trips / Book / Track / Bags / Airport / Pass / Me / 3D Flight,
+ * and Admin / Security consoles.
+ */
+(function initAerolinkPortal() {
+  "use strict";
+
+  const STORAGE_KEYS = {
+    ACCOUNTS: "aerolink_accounts_v2",
+    SESSION: "aerolink_session_v2",
+    BAGS: "aerolink_bags_v2",
+    INCIDENTS: "aerolink_incidents_v2",
+    AUDIT: "aerolink_audit_v2"
+  };
+
+  // Pure-JS SHA-256 so password hashing works identically across HTTPS, HTTP localhost, and file://
+  function sha256(ascii) {
+    function rightRotate(value, amount) {
+      return (value >>> amount) | (value << (32 - amount));
+    }
+    const mathPow = Math.pow;
+    const maxWord = mathPow(2, 32);
+    const lengthProperty = "length";
+    let i, j;
+    let result = "";
+    const words = [];
+    const asciiBitLength = ascii[lengthProperty] * 8;
+    let hash = (sha256.h = sha256.h || []);
+    const k = (sha256.k = sha256.k || []);
+    let primeCounter = k[lengthProperty];
+
+    const isComposite = {};
+    for (let candidate = 2; primeCounter < 64; candidate++) {
+      if (!isComposite[candidate]) {
+        for (i = 0; i < 313; i += candidate) {
+          isComposite[i] = candidate;
+        }
+        hash[primeCounter] = (mathPow(candidate, 0.5) * maxWord) | 0;
+        k[primeCounter++] = (mathPow(candidate, 1 / 3) * maxWord) | 0;
+      }
+    }
+
+    ascii += "\x80";
+    while ((ascii[lengthProperty] % 64) - 56) ascii += "\x00";
+    for (i = 0; i < ascii[lengthProperty]; i++) {
+      j = ascii.charCodeAt(i);
+      if (j >> 8) return "";
+      words[i >> 2] |= j << (((3 - i) % 4) * 8);
+    }
+    words[words[lengthProperty]] = (asciiBitLength / maxWord) | 0;
+    words[words[lengthProperty]] = asciiBitLength;
+
+    for (j = 0; j < words[lengthProperty]; ) {
+      const w = words.slice(j, (j += 16));
+      const oldHash = hash;
+      hash = hash.slice(0, 8);
+
+      for (i = 0; i < 64; i++) {
+        const w15 = w[i - 15], w2 = w[i - 2];
+        const a = hash[0], e = hash[4];
+        const temp1 =
+          hash[7] +
+          (rightRotate(e, 6) ^ rightRotate(e, 11) ^ rightRotate(e, 25)) +
+          ((e & hash[5]) ^ (~e & hash[6])) +
+          k[i] +
+          (w[i] =
+            i < 16
+              ? w[i]
+              : (w[i - 16] +
+                  (rightRotate(w15, 7) ^ rightRotate(w15, 18) ^ (w15 >>> 3)) +
+                  w[i - 7] +
+                  (rightRotate(w2, 17) ^ rightRotate(w2, 19) ^ (w2 >>> 10))) |
+                0);
+        const temp2 =
+          (rightRotate(a, 2) ^ rightRotate(a, 13) ^ rightRotate(a, 22)) +
+          ((a & hash[1]) ^ (a & hash[2]) ^ (hash[1] & hash[2]));
+
+        hash = [(temp1 + temp2) | 0].concat(hash);
+        hash[4] = (hash[4] + temp1) | 0;
+      }
+
+      for (i = 0; i < 8; i++) {
+        hash[i] = (hash[i] + oldHash[i]) | 0;
+      }
+    }
+
+    for (i = 0; i < 8; i++) {
+      for (j = 3; j + 1; j--) {
+        const b = (hash[i] >> (j * 8)) & 255;
+        result += (b < 16 ? 0 : "") + b.toString(16);
+      }
+    }
+    return result;
+  }
+
+  function hashPassword(id, rawPassword) {
+    const utf8 = unescape(encodeURIComponent(`AEROLINK_OBSIDIAN_2026:${String(id).toUpperCase()}:${rawPassword}`));
+    return sha256(utf8);
+  }
+
+  function escapeHtml(value) {
+    return String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function getInitials(name) {
+    const parts = String(name || "AL").trim().split(/\s+/);
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  }
+
+  function formatTimestamp(isoString) {
+    if (!isoString) return "NEVER";
+    try {
+      const date = new Date(isoString);
+      return date.toLocaleString("en-GB", {
+        month: "short",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false
+      });
+    } catch (_) {
+      return isoString;
+    }
+  }
+
+  function createSeedAccounts() {
+    return [
+      {
+        id: "AX-4471",
+        username: "sophia.w",
+        email: "sophia.w@mail.com",
+        passwordHash: hashPassword("AX-4471", "Aero@2026"),
+        fullName: "Sophia Williams",
+        role: "user",
+        tier: "GOLD",
+        points: 42180,
+        memberNo: "AX 4471 8820",
+        memberSince: "2019",
+        status: "ACTIVE",
+        assignedFlight: "AX 412 · AMS ➔ LIS",
+        assignedBag: "0412 2481",
+        gate: "D14",
+        seat: "12A",
+        createdAt: "2019-04-12T08:00:00.000Z",
+        lastLogin: null
+      },
+      {
+        id: "ADM-001",
+        username: "admin",
+        email: "admin@aerolink.aero",
+        passwordHash: hashPassword("ADM-001", "Admin@737"),
+        fullName: "Arham Ali",
+        role: "admin",
+        tier: "COMMAND",
+        points: 98400,
+        memberNo: "ADM-001",
+        memberSince: "2020",
+        status: "ACTIVE",
+        assignedFlight: "ALL NETWORK",
+        assignedBag: "EK 784502",
+        gate: "COMMAND DECK",
+        seat: "UNRESTRICTED",
+        createdAt: "2026-12-01T08:00:00.000Z",
+        lastLogin: null
+      },
+      {
+        id: "SEC-104",
+        username: "security",
+        email: "security@aerolink.aero",
+        passwordHash: hashPassword("SEC-104", "Security@737"),
+        fullName: "Tariq Vance",
+        role: "security",
+        tier: "OPS",
+        points: 18500,
+        memberNo: "SEC-104",
+        memberSince: "2022",
+        status: "ACTIVE",
+        assignedFlight: "T3 SCREENING",
+        assignedBag: "EK 784502",
+        gate: "CHECKPOINT D14",
+        seat: "SCANNER 09",
+        createdAt: "2026-12-01T08:15:00.000Z",
+        lastLogin: null
+      },
+      {
+        id: "USR-204",
+        username: "user",
+        email: "sara.khan@mail.com",
+        passwordHash: hashPassword("USR-204", "User@737"),
+        fullName: "Sara Khan",
+        role: "user",
+        tier: "GOLD",
+        points: 29450,
+        memberNo: "AX 2049 1102",
+        memberSince: "2023",
+        status: "ACTIVE",
+        assignedFlight: "EK 001 · DXB ➔ LHR",
+        assignedBag: "EK 784502",
+        gate: "A12",
+        seat: "04A",
+        createdAt: "2026-12-03T06:00:00.000Z",
+        lastLogin: null
+      }
+    ];
+  }
+
+  function createSeedBags() {
+    return [
+      {
+        bagId: "0412 2481",
+        ownerId: "AX-4471",
+        ownerName: "Sophia Williams",
+        flight: "AX 412",
+        route: "AMS ➔ LIS",
+        checkpoint: "AMS Departures 3 · Desk 8",
+        hold: "Hold 2 · Pallet #09",
+        belt: "Belt 4 · LIS Arrivals",
+        weightKg: 18.4,
+        status: "ON BOARD",
+        securityState: "CLEARED",
+        updatedBy: "SEC-104",
+        updatedAt: "2026-12-19T13:51:00.000Z",
+        note: "Loaded on AX 412 · On your aircraft"
+      },
+      {
+        bagId: "EK 784502",
+        ownerId: "USR-204",
+        ownerName: "Sara Khan",
+        flight: "EK 001",
+        route: "DXB ➔ LHR",
+        checkpoint: "X-Ray Scanner 09",
+        hold: "Hold 2A · Pallet #14",
+        belt: "Belt 08 · LHR T3",
+        weightKg: 24.5,
+        status: "LOADED",
+        securityState: "CLEARED",
+        updatedBy: "SEC-104",
+        updatedAt: "2026-12-19T06:28:00.000Z",
+        note: "Loaded on board · RFID beacon active"
+      },
+      {
+        bagId: "EK 912440",
+        ownerId: "USR-209",
+        ownerName: "Zain Raza",
+        flight: "EK 201",
+        route: "DXB ➔ JFK",
+        checkpoint: "Zone C · Scanner 04",
+        hold: "Hold 1B · Pallet #06",
+        belt: "Belt 03 · JFK T4",
+        weightKg: 19.2,
+        status: "SCREENING",
+        securityState: "PENDING",
+        updatedBy: "SYSTEM",
+        updatedAt: "2026-12-19T06:40:00.000Z",
+        note: "In queue for automated X-ray verification"
+      },
+      {
+        bagId: "EK 440118",
+        ownerId: "USR-312",
+        ownerName: "Elena Rostova",
+        flight: "EK 019",
+        route: "DXB ➔ MAN",
+        checkpoint: "Terminal 3 · Bay 02",
+        hold: "Hold Area · Inspection",
+        belt: "Hold Bay",
+        weightKg: 28.0,
+        status: "HOLD",
+        securityState: "FLAGGED",
+        updatedBy: "SEC-104",
+        updatedAt: "2026-12-19T06:50:00.000Z",
+        note: "High-density power bank detected — manual inspect required"
+      }
+    ];
+  }
+
+  function createSeedIncidents() {
+    return [
+      {
+        id: "INC-901",
+        checkpoint: "AMS Pier D · Scanner 09",
+        severity: "HIGH",
+        status: "OPEN",
+        reportedBy: "SEC-104",
+        timestamp: "2026-12-19T06:51:00.000Z",
+        summary: "Bag EK 440118 flagged for unshielded lithium cell pack during dual-energy scan."
+      },
+      {
+        id: "INC-898",
+        checkpoint: "Gate D14 Biometric Lane",
+        severity: "MEDIUM",
+        status: "INVESTIGATING",
+        reportedBy: "SEC-104",
+        timestamp: "2026-12-19T06:34:00.000Z",
+        summary: "Boarding scanner #2 latency spike (420ms); fallback QR verification active."
+      }
+    ];
+  }
+
+  function createSeedAudit() {
+    return [
+      {
+        id: "AUD-1001",
+        timestamp: "2026-12-19T13:51:00.000Z",
+        actorId: "SEC-104",
+        role: "security",
+        action: "BAG_CLEARED",
+        detail: "Cleared bag 0412 2481 for AX 412 (AMS -> LIS)"
+      },
+      {
+        id: "AUD-1002",
+        timestamp: "2026-12-19T06:50:00.000Z",
+        actorId: "SEC-104",
+        role: "security",
+        action: "BAG_FLAGGED",
+        detail: "Flagged bag EK 440118 for secondary inspection"
+      },
+      {
+        id: "AUD-1003",
+        timestamp: "2026-12-19T07:00:00.000Z",
+        actorId: "ADM-001",
+        role: "admin",
+        action: "SYSTEM_SYNC",
+        detail: "AEROLINK Unified Flight & Operations OS initialized"
+      }
+    ];
+  }
+
+  function loadJson(key, fallbackFactory) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) {
+        const initial = fallbackFactory();
+        localStorage.setItem(key, JSON.stringify(initial));
+        return initial;
+      }
+      return JSON.parse(raw);
+    } catch (_) {
+      const initial = fallbackFactory();
+      try {
+        localStorage.setItem(key, JSON.stringify(initial));
+      } catch (__) {}
+      return initial;
+    }
+  }
+
+  function saveJson(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch (_) {}
+  }
+
+  const CORE_DEMO_IDS = new Set(["AX-4471", "ADM-001", "SEC-104", "USR-204"]);
+
+  function getAccounts() {
+    let list = loadJson(STORAGE_KEYS.ACCOUNTS, createSeedAccounts);
+    if (!Array.isArray(list)) list = createSeedAccounts();
+    const seeds = createSeedAccounts();
+    let changed = false;
+    for (const seed of seeds) {
+      const existing = list.find((acc) => acc && acc.id === seed.id);
+      if (!existing) {
+        list.unshift(seed);
+        changed = true;
+      } else if (!existing.email || !existing.passwordHash) {
+        existing.email = seed.email;
+        existing.passwordHash = seed.passwordHash;
+        changed = true;
+      }
+    }
+    if (changed) saveAccounts(list);
+    return list;
+  }
+  function saveAccounts(list) { saveJson(STORAGE_KEYS.ACCOUNTS, list); }
+  function getBags() { return loadJson(STORAGE_KEYS.BAGS, createSeedBags); }
+  function saveBags(list) { saveJson(STORAGE_KEYS.BAGS, list); }
+  function getIncidents() { return loadJson(STORAGE_KEYS.INCIDENTS, createSeedIncidents); }
+  function saveIncidents(list) { saveJson(STORAGE_KEYS.INCIDENTS, list); }
+  function getAuditLogs() { return loadJson(STORAGE_KEYS.AUDIT, createSeedAudit); }
+
+  function appendAudit(actorId, role, action, detail) {
+    const logs = getAuditLogs();
+    logs.unshift({
+      id: "AUD-" + Math.floor(1000 + Math.random() * 9000),
+      timestamp: new Date().toISOString(),
+      actorId: actorId || "ANON",
+      role: role || "guest",
+      action,
+      detail
+    });
+    if (logs.length > 80) logs.length = 80;
+    saveJson(STORAGE_KEYS.AUDIT, logs);
+  }
+
+  function getStoredSession() {
+    try {
+      const rawSession = sessionStorage.getItem(STORAGE_KEYS.SESSION) || localStorage.getItem(STORAGE_KEYS.SESSION);
+      if (!rawSession) return null;
+      const parsed = JSON.parse(rawSession);
+      if (!parsed || !parsed.accountId) return null;
+      const accounts = getAccounts();
+      return accounts.find((acc) => acc.id === parsed.accountId && acc.status === "ACTIVE") || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveSession(account, remember) {
+    const payload = JSON.stringify({
+      accountId: account.id,
+      role: account.role,
+      loggedInAt: new Date().toISOString()
+    });
+    sessionStorage.setItem(STORAGE_KEYS.SESSION, payload);
+    if (remember) {
+      localStorage.setItem(STORAGE_KEYS.SESSION, payload);
+    } else {
+      localStorage.removeItem(STORAGE_KEYS.SESSION);
+    }
+  }
+
+  function clearSession() {
+    sessionStorage.removeItem(STORAGE_KEYS.SESSION);
+    localStorage.removeItem(STORAGE_KEYS.SESSION);
+  }
+
+  // Role Navigation Profiles
+  const ROLE_CONFIG = {
+    user: {
+      label: "GOLD · PASSENGER",
+      badgeClass: "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/35",
+      dotClass: "bg-amber-500",
+      navItems: [
+        { view: "trips", label: "Trips" },
+        { view: "book", label: "Book" },
+        { view: "track", label: "Track" },
+        { view: "bags", label: "Bags" },
+        { view: "airport", label: "Airport" },
+        { view: "pass", label: "Pass" },
+        { view: "experience", label: "Flight 3D" },
+        { view: "me", label: "Me" }
+      ],
+      defaultView: "trips"
+    },
+    security: {
+      label: "SECURITY · OPS",
+      badgeClass: "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/40",
+      dotClass: "bg-amber-500",
+      navItems: [
+        { view: "security", label: "Security Hub" },
+        { view: "trips", label: "Trips" },
+        { view: "track", label: "Track" },
+        { view: "bags", label: "Bags" },
+        { view: "airport", label: "Airport" },
+        { view: "experience", label: "Flight 3D" }
+      ],
+      defaultView: "security"
+    },
+    admin: {
+      label: "ADMIN · COMMANDER",
+      badgeClass: "bg-primary/15 text-primary border-primary/40",
+      dotClass: "bg-primary",
+      navItems: [
+        { view: "admin", label: "Admin Hub" },
+        { view: "security", label: "Security" },
+        { view: "trips", label: "Trips" },
+        { view: "book", label: "Book" },
+        { view: "track", label: "Track" },
+        { view: "bags", label: "Bags" },
+        { view: "experience", label: "Flight 3D" },
+        { view: "me", label: "Me" }
+      ],
+      defaultView: "admin"
+    }
+  };
+
+  const VIEW_ELEMENT_MAP = {
+    trips: "view-trips",
+    book: "view-book",
+    pass: "view-pass",
+    track: "view-track",
+    bags: "view-bags",
+    airport: "view-airport",
+    me: "view-me",
+    experience: "view-experience",
+    admin: "admin-console",
+    security: "security-console"
+  };
+
+  let currentAccount = null;
+  let currentView = "trips";
+
+  // DOM References
+  const authGate = document.getElementById("auth-gate");
+  const appShell = document.getElementById("app-shell");
+  const loginPanel = document.getElementById("auth-login-panel");
+  const registerPanel = document.getElementById("auth-register-panel");
+  const loginForm = document.getElementById("aerolink-login-form");
+  const registerForm = document.getElementById("aerolink-register-form");
+  const loginIdentifierInput = document.getElementById("login-identifier");
+  const loginPasswordInput = document.getElementById("login-password");
+  const loginRememberInput = document.getElementById("login-remember");
+  const loginErrorBox = document.getElementById("login-error-box");
+  const loginErrorText = document.getElementById("login-error-text");
+  const togglePwdBtn = document.getElementById("toggle-password-visibility");
+  const togglePwdIcon = document.getElementById("toggle-password-icon");
+
+  const regPasswordInput = document.getElementById("reg-password");
+  const regTogglePwdBtn = document.getElementById("reg-toggle-pwd");
+  const regTogglePwdIcon = document.getElementById("reg-toggle-pwd-icon");
+  const registerErrorBox = document.getElementById("register-error-box");
+  const registerErrorText = document.getElementById("register-error-text");
+
+  const navRoleBadge = document.getElementById("nav-role-badge");
+  const navUserInitials = document.getElementById("nav-user-initials");
+  const navUserName = document.getElementById("nav-user-name");
+  const navUserId = document.getElementById("nav-user-id");
+  const signOutBtn = document.getElementById("logout-btn");
+  const mainNav = document.getElementById("main-nav");
+  const authUserCluster = document.getElementById("auth-user-cluster");
+  const guestAuthPill = document.getElementById("guest-auth-pill");
+
+  function setDisplayClass(el, visible, displayClass) {
+    if (!el) return;
+    if (visible) {
+      el.classList.remove("hidden");
+      if (displayClass) el.classList.add(displayClass);
+    } else {
+      if (displayClass) el.classList.remove(displayClass);
+      el.classList.add("hidden");
+    }
+  }
+
+  function showLoginError(message) {
+    if (!loginErrorBox || !loginErrorText) return;
+    loginErrorText.textContent = message;
+    setDisplayClass(loginErrorBox, true, "flex");
+  }
+
+  function clearLoginError() {
+    setDisplayClass(loginErrorBox, false, "flex");
+  }
+
+  function showRegisterError(message) {
+    if (!registerErrorBox || !registerErrorText) return;
+    registerErrorText.textContent = message;
+    setDisplayClass(registerErrorBox, true, "flex");
+  }
+
+  function clearRegisterError() {
+    setDisplayClass(registerErrorBox, false, "flex");
+  }
+
+  function switchAuthMode(mode) {
+    clearLoginError();
+    clearRegisterError();
+    if (!loginPanel || !registerPanel) return;
+    if (mode === "register") {
+      loginPanel.classList.add("hidden");
+      registerPanel.classList.remove("hidden");
+      registerPanel.classList.add("view-enter");
+    } else {
+      registerPanel.classList.add("hidden");
+      loginPanel.classList.remove("hidden");
+      loginPanel.classList.add("view-enter");
+    }
+  }
+
+  // Live Password Strength Meter on Create Account Screen
+  function updatePasswordStrengthMeter(pwd) {
+    const hasLen = pwd.length >= 8;
+    const hasUpper = /[A-Z]/.test(pwd);
+    const hasNum = /[0-9]/.test(pwd);
+    const hasSpecial = /[^A-Za-z0-9]/.test(pwd);
+
+    const score = [hasLen, hasUpper, hasNum, hasSpecial || pwd.length >= 12].filter(Boolean).length;
+
+    const rules = [
+      { id: "rule-len", ok: hasLen },
+      { id: "rule-upper", ok: hasUpper },
+      { id: "rule-num", ok: hasNum }
+    ];
+    rules.forEach((r) => {
+      const el = document.getElementById(r.id);
+      if (!el) return;
+      el.classList.toggle("text-emerald-600", r.ok);
+      el.classList.toggle("dark:text-emerald-400", r.ok);
+      el.classList.toggle("font-semibold", r.ok);
+      el.classList.toggle("text-text-secondary", !r.ok);
+    });
+
+    const bars = document.querySelectorAll("#reg-strength-bars span");
+    const colorClass =
+      score <= 1 ? "bg-red-500" : score === 2 ? "bg-amber-500" : score === 3 ? "bg-[#246bfd]" : "bg-emerald-500";
+    bars.forEach((bar, idx) => {
+      bar.className = "h-1 rounded-full transition-colors duration-300 " + (idx < score ? colorClass : "bg-border-variant");
+    });
+  }
+
+  if (regPasswordInput) {
+    regPasswordInput.addEventListener("input", () => updatePasswordStrengthMeter(regPasswordInput.value));
+  }
+
+  function buildNavigationForRole(role) {
+    const cfg = ROLE_CONFIG[role] || ROLE_CONFIG.user;
+    if (mainNav) {
+      mainNav.innerHTML = cfg.navItems
+        .map((item) => {
+          return `<button type="button" class="top-nav-pill px-2.5 xl:px-3.5 py-1.5 rounded-full text-[11px] xl:text-xs font-semibold transition-all text-text-secondary hover:text-text-primary whitespace-nowrap" data-nav-view="${escapeHtml(item.view)}" data-cursor-label="${escapeHtml(item.label.toUpperCase())}">${escapeHtml(item.label)}</button>`;
+        })
+        .join("");
+    }
+  }
+
+  function updateNavHighlights(viewKey) {
+    // Desktop header pills
+    document.querySelectorAll(".top-nav-pill").forEach((pill) => {
+      const isMatch = pill.getAttribute("data-nav-view") === viewKey;
+      if (isMatch) {
+        pill.className =
+          "top-nav-pill px-2.5 xl:px-3.5 py-1.5 rounded-full text-[11px] xl:text-xs font-semibold transition-all bg-[#246bfd] text-white shadow-[0_4px_14px_rgba(36,107,253,0.4)] whitespace-nowrap";
+      } else {
+        pill.className =
+          "top-nav-pill px-2.5 xl:px-3.5 py-1.5 rounded-full text-[11px] xl:text-xs font-semibold transition-all text-text-secondary hover:text-text-primary hover:bg-surface-variant/50 whitespace-nowrap";
+      }
+    });
+
+    // Mobile bottom dock tabs
+    const dockMatch = viewKey === "pass" || viewKey === "airport" ? "trips" : viewKey;
+    document.querySelectorAll(".dock-tab").forEach((tab) => {
+      const isMatch = tab.getAttribute("data-nav-view") === dockMatch;
+      tab.classList.toggle("text-primary", isMatch);
+      tab.classList.toggle("font-bold", isMatch);
+      tab.classList.toggle("text-text-secondary", !isMatch);
+    });
+  }
+
+  function switchView(viewKey, shouldScrollTop = true) {
+    if (!currentAccount) return;
+    const targetId = VIEW_ELEMENT_MAP[viewKey] || VIEW_ELEMENT_MAP.trips;
+
+    // Protect admin/security views from non-authorized roles
+    if (viewKey === "admin" && currentAccount.role !== "admin") return;
+    if (viewKey === "security" && currentAccount.role !== "security" && currentAccount.role !== "admin") return;
+
+    currentView = viewKey;
+    document.querySelectorAll(".app-view").forEach((el) => {
+      el.classList.add("hidden");
+    });
+
+    const targetEl = document.getElementById(targetId);
+    if (targetEl) {
+      targetEl.classList.remove("hidden");
+    }
+
+    updateNavHighlights(viewKey);
+
+    if (viewKey === "experience" && typeof window.aerolinkRefreshViewport === "function") {
+      requestAnimationFrame(() => window.aerolinkRefreshViewport());
+    }
+
+    window.dispatchEvent(new CustomEvent("aerolink-view-change", { detail: { view: viewKey, account: currentAccount } }));
+
+    if (shouldScrollTop) {
+      window.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }
+
+  function renderHeaderIdentity(account) {
+    if (!account) {
+      if (mainNav) mainNav.classList.remove("md:flex");
+      setDisplayClass(authUserCluster, false, "flex");
+      setDisplayClass(guestAuthPill, true, "inline-flex");
+      return;
+    }
+
+    const cfg = ROLE_CONFIG[account.role] || ROLE_CONFIG.user;
+    if (mainNav) mainNav.classList.add("md:flex");
+    setDisplayClass(authUserCluster, true, "flex");
+    setDisplayClass(guestAuthPill, false, "inline-flex");
+
+    if (navUserInitials) navUserInitials.textContent = getInitials(account.fullName);
+    if (navUserName) navUserName.textContent = account.fullName;
+    if (navUserId) navUserId.textContent = account.memberNo || account.id;
+    if (navRoleBadge) {
+      navRoleBadge.className = `hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-telemetry-mono-bold text-[10px] tracking-wider ${cfg.badgeClass}`;
+      navRoleBadge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${cfg.dotClass} animate-pulse"></span><span>${escapeHtml(cfg.label)}</span>`;
+    }
+  }
+
+  // Admin Console Render
+  function renderAdminDashboard() {
+    if (!currentAccount || currentAccount.role !== "admin") return;
+
+    const accounts = getAccounts();
+    const bags = getBags();
+    const incidents = getIncidents();
+    const logs = getAuditLogs();
+
+    const kpiAccounts = document.getElementById("admin-kpi-accounts");
+    const kpiSecurity = document.getElementById("admin-kpi-security");
+    const kpiFlagged = document.getElementById("admin-kpi-flagged");
+    const kpiAudit = document.getElementById("admin-kpi-audit");
+
+    if (kpiAccounts) kpiAccounts.textContent = String(accounts.length);
+    if (kpiSecurity) kpiSecurity.textContent = String(incidents.filter((i) => i.status !== "RESOLVED").length);
+    if (kpiFlagged) kpiFlagged.textContent = String(bags.filter((b) => b.securityState === "FLAGGED").length);
+    if (kpiAudit) kpiAudit.textContent = String(logs.length);
+
+    const accountsBody = document.getElementById("admin-accounts-tbody");
+    if (accountsBody) {
+      accountsBody.innerHTML = accounts
+        .map((acc) => {
+          const isSelf = acc.id === currentAccount.id;
+          return `
+            <tr class="border-b border-border-hairline hover:bg-surface-container-low transition-colors">
+              <td class="py-3 px-3 font-telemetry-mono-bold text-xs text-text-primary whitespace-nowrap">${escapeHtml(acc.id)}</td>
+              <td class="py-3 px-3 font-telemetry-mono text-xs text-primary whitespace-nowrap">${escapeHtml(acc.email || "@" + acc.username)}</td>
+              <td class="py-3 px-3 text-sm font-medium text-text-primary whitespace-nowrap">${escapeHtml(acc.fullName)}</td>
+              <td class="py-3 px-3 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full bg-surface-container-lowest border border-border-hairline font-telemetry-mono text-[10px] uppercase">${escapeHtml(acc.role)}</span></td>
+              <td class="py-3 px-3 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full ${acc.status === "ACTIVE" ? "bg-emerald-500/15 text-emerald-500" : "bg-red-500/15 text-red-500"} font-telemetry-mono text-[10px]">${escapeHtml(acc.status)}</span></td>
+              <td class="py-3 px-3 text-right whitespace-nowrap">
+                ${
+                  isSelf
+                    ? `<span class="text-[10px] font-telemetry-mono text-text-secondary">YOU</span>`
+                    : CORE_DEMO_IDS.has(acc.id)
+                    ? `<button type="button" data-admin-action="toggle-status" data-account-id="${escapeHtml(acc.id)}" class="px-2 py-1 rounded-lg bg-surface-container-lowest border border-border-hairline text-[10px] font-telemetry-mono mr-1">${acc.status === "ACTIVE" ? "SUSPEND" : "ACTIVATE"}</button>
+                       <span class="px-2 py-1 rounded-lg bg-surface-container-lowest text-[10px] font-telemetry-mono text-text-secondary">DEMO</span>`
+                    : `<button type="button" data-admin-action="toggle-status" data-account-id="${escapeHtml(acc.id)}" class="px-2 py-1 rounded-lg bg-surface-container-lowest border border-border-hairline text-[10px] font-telemetry-mono mr-1">${acc.status === "ACTIVE" ? "SUSPEND" : "ACTIVATE"}</button>
+                       <button type="button" data-admin-action="delete" data-account-id="${escapeHtml(acc.id)}" class="px-2 py-1 rounded-lg bg-red-500/10 text-red-500 text-[10px] font-telemetry-mono">DEL</button>`
+                }
+              </td>
+            </tr>`;
+        })
+        .join("");
+    }
+
+    const auditList = document.getElementById("admin-audit-list");
+    if (auditList) {
+      const filterRole = (document.getElementById("admin-audit-filter") || {}).value || "all";
+      const filteredLogs = filterRole === "all" ? logs : logs.filter((l) => l.role === filterRole);
+      auditList.innerHTML = filteredLogs
+        .slice(0, 20)
+        .map(
+          (entry) => `
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-xl bg-surface-container-lowest border border-border-hairline">
+            <div class="flex items-center gap-3">
+              <span class="px-2 py-0.5 rounded bg-surface-elevated border border-border-hairline font-telemetry-mono-bold text-[10px] text-primary shrink-0">${escapeHtml(entry.action)}</span>
+              <span class="text-xs text-text-primary">${escapeHtml(entry.detail)}</span>
+            </div>
+            <span class="font-telemetry-mono text-[10px] text-text-secondary shrink-0">${escapeHtml(formatTimestamp(entry.timestamp))}</span>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
+  // Security Console Render
+  function renderSecurityConsole() {
+    if (!currentAccount || (currentAccount.role !== "security" && currentAccount.role !== "admin")) return;
+
+    const bags = getBags();
+    const incidents = getIncidents();
+
+    const statCleared = document.getElementById("sec-stat-cleared");
+    const statPending = document.getElementById("sec-stat-pending");
+    const statFlagged = document.getElementById("sec-stat-flagged");
+    if (statCleared) statCleared.textContent = String(bags.filter((b) => b.securityState === "CLEARED").length);
+    if (statPending) statPending.textContent = String(bags.filter((b) => b.securityState === "PENDING").length);
+    if (statFlagged) statFlagged.textContent = String(bags.filter((b) => b.securityState === "FLAGGED").length);
+
+    const bagTbody = document.getElementById("security-bag-tbody");
+    if (bagTbody) {
+      bagTbody.innerHTML = bags
+        .map((bag) => {
+          const badge =
+            bag.securityState === "CLEARED"
+              ? "bg-emerald-500/15 text-emerald-500"
+              : bag.securityState === "FLAGGED"
+              ? "bg-red-500/15 text-red-500"
+              : "bg-amber-500/15 text-amber-500";
+          return `
+            <tr class="border-b border-border-hairline">
+              <td class="py-3 px-3 font-telemetry-mono-bold text-xs text-text-primary whitespace-nowrap">${escapeHtml(bag.bagId)}</td>
+              <td class="py-3 px-3 text-xs text-text-primary whitespace-nowrap">${escapeHtml(bag.ownerName)} <span class="text-text-secondary">(${escapeHtml(bag.flight)})</span></td>
+              <td class="py-3 px-3 text-xs text-text-secondary whitespace-nowrap">${escapeHtml(bag.checkpoint)}</td>
+              <td class="py-3 px-3 whitespace-nowrap"><span class="px-2 py-0.5 rounded-full font-telemetry-mono-bold text-[10px] ${badge}">${escapeHtml(bag.securityState)}</span></td>
+              <td class="py-3 px-3 text-xs text-text-secondary max-w-[200px] truncate">${escapeHtml(bag.note)}</td>
+              <td class="py-3 px-3 text-right whitespace-nowrap">
+                <button type="button" data-sec-bag="${escapeHtml(bag.bagId)}" data-sec-status="CLEARED" class="px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-500 font-telemetry-mono-bold text-[10px] mr-1">CLEAR</button>
+                <button type="button" data-sec-bag="${escapeHtml(bag.bagId)}" data-sec-status="FLAGGED" class="px-2 py-1 rounded-lg bg-red-500/15 text-red-500 font-telemetry-mono-bold text-[10px] mr-1">FLAG</button>
+                <button type="button" data-sec-bag="${escapeHtml(bag.bagId)}" data-sec-status="PENDING" class="px-2 py-1 rounded-lg bg-surface-container-lowest border border-border-hairline text-text-secondary font-telemetry-mono text-[10px]">HOLD</button>
+              </td>
+            </tr>`;
+        })
+        .join("");
+    }
+
+    const incList = document.getElementById("security-incidents-list");
+    if (incList) {
+      incList.innerHTML = incidents
+        .map(
+          (inc) => `
+          <div class="p-3.5 rounded-2xl bg-surface-container-lowest border border-border-hairline">
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <span class="font-telemetry-mono-bold text-xs text-text-primary">${escapeHtml(inc.id)} · ${escapeHtml(inc.checkpoint)}</span>
+              <button type="button" data-inc-toggle="${escapeHtml(inc.id)}" class="px-2.5 py-0.5 rounded-full text-[10px] font-telemetry-mono-bold ${
+                inc.status === "RESOLVED" ? "bg-emerald-500/15 text-emerald-500" : "bg-amber-500/15 text-amber-500"
+              }">${escapeHtml(inc.status)}</button>
+            </div>
+            <p class="text-xs text-text-secondary">${escapeHtml(inc.summary)}</p>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
+  function enterPortal(account) {
+    currentAccount = account;
+    if (authGate) authGate.classList.add("hidden");
+    if (appShell) appShell.classList.remove("hidden");
+
+    buildNavigationForRole(account.role);
+    renderHeaderIdentity(account);
+
+    if (account.role === "admin") {
+      renderAdminDashboard();
+      renderSecurityConsole();
+    } else if (account.role === "security") {
+      renderSecurityConsole();
+    }
+
+    const cfg = ROLE_CONFIG[account.role] || ROLE_CONFIG.user;
+    window.dispatchEvent(new CustomEvent("aerolink-auth-login", { detail: { account } }));
+    switchView(cfg.defaultView, true);
+  }
+
+  function exitToLoginGate() {
+    if (currentAccount) {
+      appendAudit(currentAccount.id, currentAccount.role, "LOGOUT", `${currentAccount.fullName} signed out`);
+    }
+    currentAccount = null;
+    clearSession();
+    renderHeaderIdentity(null);
+
+    if (appShell) appShell.classList.add("hidden");
+    if (authGate) authGate.classList.remove("hidden");
+    if (loginPasswordInput) loginPasswordInput.value = "";
+    clearLoginError();
+    switchAuthMode("login");
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }
+
+  // Login Form Submit
+  if (loginForm) {
+    loginForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearLoginError();
+
+      const identifier = (loginIdentifierInput ? loginIdentifierInput.value : "").trim().toLowerCase();
+      const password = loginPasswordInput ? loginPasswordInput.value : "";
+      const remember = Boolean(loginRememberInput && loginRememberInput.checked);
+
+      if (!identifier || !password) {
+        showLoginError("Please enter your Email / Operator ID and Password.");
+        return;
+      }
+
+      const accounts = getAccounts();
+      const account = accounts.find(
+        (acc) =>
+          acc.username.toLowerCase() === identifier ||
+          acc.id.toLowerCase() === identifier ||
+          (acc.email && acc.email.toLowerCase() === identifier)
+      );
+
+      if (!account) {
+        appendAudit(identifier.toUpperCase(), "guest", "LOGIN_FAILED", `Unknown account: ${identifier}`);
+        showLoginError("No account found. Try sophia.w@mail.com or create an account.");
+        return;
+      }
+
+      if (hashPassword(account.id, password) !== account.passwordHash) {
+        appendAudit(account.id, account.role, "LOGIN_FAILED", `Invalid password for ${identifier}`);
+        showLoginError("Incorrect password for this account.");
+        return;
+      }
+
+      if (account.status !== "ACTIVE") {
+        showLoginError("This account has been suspended by Admin.");
+        return;
+      }
+
+      account.lastLogin = new Date().toISOString();
+      saveAccounts(accounts);
+      saveSession(account, remember);
+      appendAudit(account.id, account.role, "LOGIN_SUCCESS", `Authenticated ${account.fullName}`);
+      enterPortal(account);
+    });
+  }
+
+  // Registration Form Submit (Screen 3)
+  if (registerForm) {
+    registerForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      clearRegisterError();
+
+      const fullName = (document.getElementById("reg-fullname")?.value || "").trim();
+      const email = (document.getElementById("reg-email")?.value || "").trim().toLowerCase();
+      const password = regPasswordInput ? regPasswordInput.value : "";
+      const termsChecked = Boolean(document.getElementById("reg-terms")?.checked);
+
+      if (!fullName) {
+        showRegisterError("Please enter your full name as printed on your passport.");
+        return;
+      }
+      if (!email || !email.includes("@")) {
+        showRegisterError("Please enter a valid email address.");
+        return;
+      }
+      if (password.length < 8 || !/[A-Z]/.test(password) || !/[0-9]/.test(password)) {
+        showRegisterError("Password must have 8+ characters, 1 uppercase letter, and 1 number.");
+        return;
+      }
+      if (!termsChecked) {
+        showRegisterError("Please accept the AEROLINK conditions of carriage and privacy policy.");
+        return;
+      }
+
+      const accounts = getAccounts();
+      if (accounts.some((a) => (a.email && a.email.toLowerCase() === email) || a.username.toLowerCase() === email)) {
+        showRegisterError("An account with this email already exists. Please sign in.");
+        return;
+      }
+
+      const newId = `AX-${Math.floor(5000 + Math.random() * 4900)}`;
+      const username = email.split("@")[0].replace(/[^a-z0-9._-]/g, "") || newId.toLowerCase();
+      const newAccount = {
+        id: newId,
+        username,
+        email,
+        passwordHash: hashPassword(newId, password),
+        fullName,
+        role: "user",
+        tier: "GOLD",
+        points: 1200,
+        memberNo: `AX ${Math.floor(1000 + Math.random() * 8999)} ${Math.floor(1000 + Math.random() * 8999)}`,
+        memberSince: "2026",
+        status: "ACTIVE",
+        assignedFlight: "AX 412 · AMS ➔ LIS",
+        assignedBag: "0412 2481",
+        gate: "D14",
+        seat: "12A",
+        createdAt: new Date().toISOString(),
+        lastLogin: new Date().toISOString()
+      };
+
+      accounts.push(newAccount);
+      saveAccounts(accounts);
+      saveSession(newAccount, true);
+      appendAudit(newId, "user", "USER_REGISTERED", `New member account created (${email})`);
+      registerForm.reset();
+      updatePasswordStrengthMeter("");
+      enterPortal(newAccount);
+      if (typeof window.aerolinkToast === "function") {
+        window.aerolinkToast(`Welcome aboard, ${fullName}! +1,200 welcome points added.`);
+      }
+    });
+  }
+
+  // Auth navigation toggles & eye icons
+  document.getElementById("auth-tab-register")?.addEventListener("click", () => switchAuthMode("register"));
+  document.getElementById("auth-tab-login")?.addEventListener("click", () => switchAuthMode("login"));
+  document.getElementById("auth-back-to-login")?.addEventListener("click", () => switchAuthMode("login"));
+
+  if (togglePwdBtn && loginPasswordInput) {
+    togglePwdBtn.addEventListener("click", () => {
+      const show = loginPasswordInput.type === "password";
+      loginPasswordInput.type = show ? "text" : "password";
+      if (togglePwdIcon) togglePwdIcon.textContent = show ? "visibility_off" : "visibility";
+    });
+  }
+
+  if (regTogglePwdBtn && regPasswordInput) {
+    regTogglePwdBtn.addEventListener("click", () => {
+      const show = regPasswordInput.type === "password";
+      regPasswordInput.type = show ? "text" : "password";
+      if (regTogglePwdIcon) regTogglePwdIcon.textContent = show ? "visibility_off" : "visibility";
+    });
+  }
+
+  // Quick-fill cards
+  document.querySelectorAll("[data-fill-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchAuthMode("login");
+      if (loginIdentifierInput) loginIdentifierInput.value = btn.getAttribute("data-fill-id") || "";
+      if (loginPasswordInput) loginPasswordInput.value = btn.getAttribute("data-fill-pass") || "";
+      clearLoginError();
+      if (loginIdentifierInput) loginIdentifierInput.focus();
+    });
+  });
+
+  // Social & Face ID Sign-In (Animated Biometric Modal -> Sophia Williams)
+  function signInAsSophiaDemo(methodLabel) {
+    const accounts = getAccounts();
+    const sophia = accounts.find((a) => a.id === "AX-4471") || accounts[0];
+    if (!sophia) return;
+    sophia.lastLogin = new Date().toISOString();
+    saveAccounts(accounts);
+    saveSession(sophia, true);
+    appendAudit(sophia.id, sophia.role, "BIOMETRIC_LOGIN", `Authenticated via ${methodLabel}`);
+    enterPortal(sophia);
+  }
+
+  document.getElementById("faceid-login-btn")?.addEventListener("click", () => {
+    if (typeof window.aerolinkOpenModal !== "function") {
+      signInAsSophiaDemo("Face ID");
+      return;
+    }
+    window.aerolinkOpenModal(
+      "Face ID Verification",
+      `<div class="flex flex-col items-center py-4 text-center">
+        <div class="relative w-24 h-24 rounded-3xl bg-[#0b1120] border border-sky-500/40 flex items-center justify-center overflow-hidden mb-4">
+          <span class="material-symbols-outlined text-5xl text-sky-400">face</span>
+          <div class="absolute inset-x-2 h-0.5 bg-sky-400 shadow-[0_0_12px_#38bdf8] biometric-scan-line"></div>
+        </div>
+        <div class="text-sm font-bold text-text-primary">Scanning biometric profile...</div>
+        <div class="text-xs text-text-secondary mt-1">Verifying Sophia Williams (AX 4471 8820)</div>
+      </div>`
+    );
+    setTimeout(() => {
+      if (typeof window.aerolinkCloseModal === "function") window.aerolinkCloseModal();
+      signInAsSophiaDemo("Face ID");
+      if (typeof window.aerolinkToast === "function") window.aerolinkToast("Face ID verified · Welcome back, Sophia");
+    }, 1150);
+  });
+
+  document.querySelectorAll("[data-social-login]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const provider = btn.getAttribute("data-social-login") || "SSO";
+      signInAsSophiaDemo(provider);
+      if (typeof window.aerolinkToast === "function") {
+        window.aerolinkToast(`Signed in with ${provider} as Sophia Williams`);
+      }
+    });
+  });
+
+  document.getElementById("forgot-password-btn")?.addEventListener("click", () => {
+    if (typeof window.aerolinkOpenModal !== "function") return;
+    window.aerolinkOpenModal(
+      "Reset Password",
+      `<div class="space-y-4">
+        <p class="text-xs text-text-secondary leading-relaxed">
+          Enter your AEROLINK email to receive a one-time sign-in link, or use a demo account from the quick-fill panel.
+        </p>
+        <input id="forgot-email-input" type="email" class="aero-input w-full rounded-xl px-3.5 py-2.5 text-sm" placeholder="sophia.w@mail.com" value="sophia.w@mail.com" />
+        <button id="forgot-send-btn" type="button" class="w-full py-3 rounded-xl bg-[#246bfd] text-white font-semibold text-sm">Send Recovery Link</button>
+      </div>`
+    );
+    document.getElementById("forgot-send-btn")?.addEventListener("click", () => {
+      window.aerolinkCloseModal();
+      window.aerolinkToast("Recovery link sent! Demo password: Aero@2026");
+    });
+  });
+
+  // Global view navigation handler (Top pills, Bottom dock, Quick action tiles, Header Brand/Profile)
+  document.addEventListener("click", (e) => {
+    const trigger = e.target.closest("[data-nav-view]");
+    if (!trigger) return;
+    const view = trigger.getAttribute("data-nav-view");
+    if (view) switchView(view, true);
+  });
+
+  document.getElementById("brand-home-btn")?.addEventListener("click", () => {
+    if (currentAccount) switchView(ROLE_CONFIG[currentAccount.role]?.defaultView || "trips", true);
+  });
+  document.getElementById("header-profile-btn")?.addEventListener("click", () => {
+    if (currentAccount) switchView("me", true);
+  });
+
+  signOutBtn?.addEventListener("click", exitToLoginGate);
+  document.getElementById("me-signout-btn")?.addEventListener("click", exitToLoginGate);
+
+  // Admin Create Account & Table Actions
+  document.getElementById("admin-create-account-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!currentAccount || currentAccount.role !== "admin") return;
+
+    const role = document.getElementById("admin-new-role")?.value || "user";
+    const customId = (document.getElementById("admin-new-id")?.value || "").trim().toUpperCase();
+    const username = (document.getElementById("admin-new-username")?.value || "").trim().toLowerCase();
+    const fullName = (document.getElementById("admin-new-name")?.value || "").trim();
+    const password = document.getElementById("admin-new-password")?.value || "";
+    const flight = (document.getElementById("admin-new-flight")?.value || "").trim();
+    const feedback = document.getElementById("admin-create-feedback");
+
+    if (!username || !fullName || password.length < 4) {
+      if (feedback) feedback.textContent = "Provide name, username, and password (min 4 chars).";
+      return;
+    }
+
+    const accounts = getAccounts();
+    const prefix = role === "admin" ? "ADM" : role === "security" ? "SEC" : "AX";
+    const generatedId = customId || `${prefix}-${Math.floor(300 + Math.random() * 699)}`;
+    if (accounts.some((a) => a.id.toLowerCase() === generatedId.toLowerCase() || a.username.toLowerCase() === username)) {
+      if (feedback) feedback.textContent = "ID or username already exists.";
+      return;
+    }
+
+    accounts.push({
+      id: generatedId,
+      username,
+      email: username.includes("@") ? username : `${username}@aerolink.aero`,
+      passwordHash: hashPassword(generatedId, password),
+      fullName,
+      role,
+      tier: "GOLD",
+      points: 5000,
+      memberNo: generatedId,
+      memberSince: "2026",
+      status: "ACTIVE",
+      assignedFlight: flight || "AX 412 · AMS ➔ LIS",
+      assignedBag: "0412 2481",
+      gate: "D14",
+      seat: "12A",
+      createdAt: new Date().toISOString(),
+      lastLogin: null
+    });
+    saveAccounts(accounts);
+    appendAudit(currentAccount.id, "admin", "ACCOUNT_CREATED", `Created ${role.toUpperCase()} ${generatedId}`);
+    e.target.reset();
+    if (feedback) feedback.textContent = `Account ${generatedId} created!`;
+    renderAdminDashboard();
+  });
+
+  document.getElementById("admin-accounts-tbody")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-admin-action]");
+    if (!btn || !currentAccount || currentAccount.role !== "admin") return;
+    const action = btn.getAttribute("data-admin-action");
+    const targetId = btn.getAttribute("data-account-id");
+    const accounts = getAccounts();
+    const target = accounts.find((a) => a.id === targetId);
+    if (!target || target.id === currentAccount.id) return;
+
+    if (action === "toggle-status") {
+      target.status = target.status === "ACTIVE" ? "SUSPENDED" : "ACTIVE";
+      saveAccounts(accounts);
+      appendAudit(currentAccount.id, "admin", "ACCOUNT_STATUS", `${target.id} -> ${target.status}`);
+      renderAdminDashboard();
+    } else if (action === "delete" && !CORE_DEMO_IDS.has(targetId)) {
+      saveAccounts(accounts.filter((a) => a.id !== targetId));
+      appendAudit(currentAccount.id, "admin", "ACCOUNT_DELETED", `Removed ${target.id}`);
+      renderAdminDashboard();
+    }
+  });
+
+  document.getElementById("admin-audit-filter")?.addEventListener("change", renderAdminDashboard);
+
+  // Security Actions
+  document.getElementById("security-bag-tbody")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-sec-bag]");
+    if (!btn || !currentAccount || (currentAccount.role !== "security" && currentAccount.role !== "admin")) return;
+    const bagId = btn.getAttribute("data-sec-bag");
+    const nextState = btn.getAttribute("data-sec-status");
+    const bags = getBags();
+    const bag = bags.find((b) => b.bagId === bagId);
+    if (!bag) return;
+    bag.securityState = nextState;
+    bag.status = nextState === "CLEARED" ? "ON BOARD" : nextState === "FLAGGED" ? "HOLD" : "SCREENING";
+    bag.updatedBy = currentAccount.id;
+    bag.updatedAt = new Date().toISOString();
+    bag.note = `Updated to ${nextState} by ${currentAccount.id}`;
+    saveBags(bags);
+    appendAudit(currentAccount.id, currentAccount.role, `BAG_${nextState}`, `${bag.bagId} marked ${nextState}`);
+    renderSecurityConsole();
+    if (currentAccount.role === "admin") renderAdminDashboard();
+  });
+
+  document.getElementById("security-verify-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const query = (document.getElementById("security-verify-input")?.value || "").trim().toLowerCase();
+    const resEl = document.getElementById("security-verify-result");
+    if (!query || !resEl) return;
+    const acc = getAccounts().find((a) => a.id.toLowerCase() === query || a.username.toLowerCase() === query);
+    const bag = getBags().find((b) => b.bagId.toLowerCase() === query || b.ownerId.toLowerCase() === query);
+    if (!acc && !bag) {
+      resEl.innerHTML = `<div class="p-3 rounded-xl bg-red-500/10 text-red-500 text-xs font-telemetry-mono">No record for "${escapeHtml(query)}".</div>`;
+      return;
+    }
+    resEl.innerHTML = `<div class="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs">
+      <div class="font-bold text-emerald-600 dark:text-emerald-400">VERIFIED CLEARANCE</div>
+      ${acc ? `<div>${escapeHtml(acc.fullName)} (${escapeHtml(acc.id)}) · ${escapeHtml(acc.assignedFlight)}</div>` : ""}
+      ${bag ? `<div>Bag ${escapeHtml(bag.bagId)} · ${escapeHtml(bag.securityState)}</div>` : ""}
+    </div>`;
+  });
+
+  document.getElementById("security-incident-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!currentAccount || (currentAccount.role !== "security" && currentAccount.role !== "admin")) return;
+    const checkpoint = (document.getElementById("sec-inc-checkpoint")?.value || "").trim();
+    const severity = document.getElementById("sec-inc-severity")?.value || "MEDIUM";
+    const summary = (document.getElementById("sec-inc-summary")?.value || "").trim();
+    if (!checkpoint || !summary) return;
+    const incidents = getIncidents();
+    incidents.unshift({
+      id: "INC-" + Math.floor(905 + Math.random() * 90),
+      checkpoint,
+      severity,
+      status: "OPEN",
+      reportedBy: currentAccount.id,
+      timestamp: new Date().toISOString(),
+      summary
+    });
+    saveIncidents(incidents);
+    e.target.reset();
+    renderSecurityConsole();
+    if (currentAccount.role === "admin") renderAdminDashboard();
+  });
+
+  document.getElementById("security-incidents-list")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-inc-toggle]");
+    if (!btn || !currentAccount) return;
+    const id = btn.getAttribute("data-inc-toggle");
+    const incidents = getIncidents();
+    const inc = incidents.find((i) => i.id === id);
+    if (!inc) return;
+    const order = ["OPEN", "INVESTIGATING", "RESOLVED"];
+    inc.status = order[(order.indexOf(inc.status) + 1) % order.length];
+    saveIncidents(incidents);
+    renderSecurityConsole();
+    if (currentAccount.role === "admin") renderAdminDashboard();
+  });
+
+  // Expose APIs for aerolink-app.js
+  window.aerolinkSwitchView = switchView;
+  window.aerolinkGetCurrentAccount = () => currentAccount;
+  window.aerolinkUpdateAccountData = (mutator) => {
+    if (!currentAccount) return;
+    const accounts = getAccounts();
+    const idx = accounts.findIndex((a) => a.id === currentAccount.id);
+    if (idx < 0) return;
+    mutator(accounts[idx]);
+    currentAccount = accounts[idx];
+    saveAccounts(accounts);
+    renderHeaderIdentity(currentAccount);
+  };
+  window.aerolinkGetBags = getBags;
+
+  // Boot
+  getAccounts();
+  getBags();
+  getIncidents();
+  getAuditLogs();
+
+  const existingSession = getStoredSession();
+  if (existingSession) {
+    enterPortal(existingSession);
+  } else {
+    renderHeaderIdentity(null);
+  }
+})();
